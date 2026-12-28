@@ -1,12 +1,17 @@
 #![doc = include_str!("../README.md")]
 
+mod script;
+
+#[cfg(test)]
+mod tests;
+
 use ::serde::{de::DeserializeOwned, Deserialize, Serialize};
 use axum::{extract::FromRequestParts, http::request::Parts, Extension, Router as AxumRouter};
 use loco_rs::app::{AppContext, Initializer};
 use loco_rs::prelude::*;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt::Debug,
     fs::read_dir,
     path::{Path, PathBuf},
@@ -18,6 +23,7 @@ use tracing::{debug, info, trace, trace_span};
 use rhai::module_resolvers::FileModuleResolver;
 pub use rhai::serde::{from_dynamic, to_dynamic};
 pub use rhai::*;
+use script::{select_path, Script};
 pub use tera::{
     self, Context as TeraContext, Error as TeraError, Function, Kwargs, Map as TeraMap,
     State as TeraState, Tera, TeraResult, Value as TeraValue,
@@ -93,8 +99,8 @@ where
 pub struct RhaiScript {
     /// Path to the directory containing Rhai scripts.
     scripts_path: Arc<PathBuf>,
-    /// Cache of compiled Rhai scripts in [`AST`] form.
-    cache: Arc<RwLock<HashMap<PathBuf, Arc<AST>>>>,
+    /// Cache of compiled Rhai scripts.
+    cache: Arc<RwLock<HashMap<PathBuf, Arc<Script>>>>,
 }
 
 impl RhaiScript {
@@ -246,44 +252,48 @@ impl RhaiScript {
         fn_name: &str,
         args: impl FuncArgs,
     ) -> RhaiResult<Value> {
-        let mut script_path = self.scripts_path.join(script_file);
-
-        if script_path.extension().is_none() {
-            script_path.set_extension(Self::SCRIPTS_EXT);
-        }
+        let script_path = select_path(self.scripts_path.join(script_file)).map_err(|err| {
+            EvalAltResult::ErrorSystem(
+                format!("cannot resolve script file '{script_file}'"),
+                err.into(),
+            )
+        })?;
 
         let _ = trace_span!("run_script").enter();
 
-        if !script_path.exists() {
-            debug!(target: ROOT, script = script_path.to_string_lossy().as_ref(), message = SCRIPT_FILE_NOT_FOUND);
+        if let Err(err) = std::fs::metadata(&script_path) {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                debug!(target: ROOT, script = script_path.to_string_lossy().as_ref(), message = SCRIPT_FILE_NOT_FOUND);
+                return Err(EvalAltResult::ErrorSystem(
+                    SCRIPT_FILE_NOT_FOUND.to_string(),
+                    script_file.into(),
+                )
+                .into());
+            }
             return Err(EvalAltResult::ErrorSystem(
-                SCRIPT_FILE_NOT_FOUND.to_string(),
-                script_file.into(),
+                format!("cannot access script file '{}'", script_path.display()),
+                err.into(),
             )
             .into());
         }
 
         let mut cache = self.cache.write().unwrap();
 
-        let ast = if let Some(ast) = cache.get(&script_path) {
-            ast
+        let script = if let Some(script) = cache.get(&script_path) {
+            script
         } else {
-            let mut ast = self.engine().compile_file(script_path.clone())?;
-            ast.set_source(script_path.to_string_lossy().as_ref());
-            cache
-                .entry(script_path)
-                .or_insert_with(|| Arc::new(ast.clone()))
+            let script = Script::load(self.engine(), &script_path)?;
+            cache.entry(script_path).or_insert_with(|| Arc::new(script))
         };
 
-        let source = ast.source();
+        let source = script.source();
         debug!(fn_name, ?data, source, "Rhai: call function");
 
         let mut obj = to_dynamic(&*data).unwrap();
         let options = CallFnOptions::new().bind_this_ptr(&mut obj);
 
-        let result = self
-            .engine()
-            .call_fn_with_options(options, &mut Scope::new(), ast, fn_name, args)
+        let result = script
+            .call(self.engine(), options, &mut Scope::new(), fn_name, args)
             .map(|v| from_dynamic(&v).unwrap())
             .map_err(|err| match *err {
                 EvalAltResult::ErrorInFunctionCall(f, _, e, Position::NONE) if f == fn_name => e,
@@ -376,6 +386,8 @@ impl RhaiScript {
             engine
         });
 
+        let mut scripts = BTreeMap::new();
+
         for entry in read_dir(path)? {
             let entry = entry?;
             let script = entry.path();
@@ -383,60 +395,79 @@ impl RhaiScript {
             if script.is_dir() {
                 debug!(target: ROOT, dir = ?entry.file_name().to_string_lossy(), "skip dir");
                 continue;
-            } else if script
-                .extension()
-                .map_or(true, |ext| ext.to_string_lossy() != Self::SCRIPTS_EXT)
-            {
+            }
+            let extension = script.extension().and_then(|ext| ext.to_str());
+            let is_rhai = extension == Some(Self::SCRIPTS_EXT);
+            let is_grain = cfg!(feature = "grain") && extension == Some(script::GRAIN_EXT);
+
+            if !is_rhai && !is_grain {
                 debug!(target: ROOT, file = ?entry.file_name().to_string_lossy(), "skip non-script file");
                 continue;
             }
 
-            let mut ast = engine.compile_file(script.clone()).map_err(|err| {
-                Error::string(&(format!("`{}`: {err}", entry.file_name().to_string_lossy())))
-            })?;
-            ast.set_source(script.to_string_lossy().as_ref());
-            let shared_ast = Arc::new(ast);
-            debug!(target: ROOT, file = ?entry.file_name().to_string_lossy(), "compile script");
+            let stem = script
+                .file_stem()
+                .expect("script file has a stem")
+                .to_owned();
 
-            shared_ast.iter_functions()
-                .filter(|fn_def| fn_def.access != FnAccess::Private && fn_def.params.len() == 1)
-                .for_each(|fn_def| {
-                    let fn_name = fn_def.name.to_string();
-                    let ast = shared_ast.clone();
+            if is_grain || !scripts.contains_key(&stem) {
+                scripts.insert(stem, script);
+            }
+        }
 
-                    let f = move |value: &TeraValue,
-                                  kwargs: Kwargs,
-                                  _state: &TeraState|
-                          -> TeraResult<TeraValue> {
-                        let vars = kwargs_to_map(&kwargs);
+        for path in scripts.into_values() {
+            let file = path
+                .file_name()
+                .expect("script file has a name")
+                .to_string_lossy();
 
-                        trace!(target: ROOT, fn_name, ?value, ?vars, "Rhai: call Tera filter");
+            let shared_script = Arc::new(
+                Script::load(engine, &path)
+                    .map_err(|err| Error::string(&format!("`{file}`: {err}")))?,
+            );
 
-                        let mut obj = to_dynamic(&serde_json::to_value(value).map_err(TeraError::message)?).unwrap();
-                        let dict = to_dynamic(&vars).unwrap().cast::<Map>();
+            debug!(target: ROOT, file = ?file, "load script");
 
-                        let scope = &mut Scope::new();
-                        dict.iter().for_each(|(k, v)| {
-                            scope.push_dynamic(k.clone(), v.clone());
-                        });
+            for name in shared_script.filter_names() {
+                let fn_name = name.clone();
+                let script = shared_script.clone();
 
-                        let options = CallFnOptions::new().bind_this_ptr(&mut obj);
+                let f = move |value: &TeraValue,
+                              kwargs: Kwargs,
+                              _state: &TeraState|
+                      -> TeraResult<TeraValue> {
+                    let vars = kwargs_to_map(&kwargs);
 
-                        let result = engine
-                            .call_fn_with_options::<Dynamic>(options, scope, &ast, &fn_name, (dict,))
-                            .map_err(TeraError::message)?;
+                    trace!(target: ROOT, fn_name, ?value, ?vars, "Rhai: call Tera filter");
 
-                        let result = tera_from_json(from_dynamic(&result).unwrap())?;
+                    let mut obj =
+                        to_dynamic(&serde_json::to_value(value).map_err(TeraError::message)?)
+                            .unwrap();
+                    let dict = to_dynamic(&vars).unwrap().cast::<Map>();
 
-                        trace!(target: ROOT, ?result, fn_name, ?vars, "Rhai: return value from Tera filter");
+                    let scope = &mut Scope::new();
 
-                        Ok(result)
-                    };
+                    dict.iter().for_each(|(k, v)| {
+                        scope.push_dynamic(k.clone(), v.clone());
+                    });
 
-                    tera.register_filter(fn_def.name.to_string(), f);
+                    let options = CallFnOptions::new().bind_this_ptr(&mut obj);
 
-                    info!(target: ROOT, fn_name = fn_def.name, file = ?entry.file_name().to_string_lossy(), "register Tera filter");
-                });
+                    let result = script
+                        .call(engine, options, scope, &fn_name, (dict,))
+                        .map_err(TeraError::message)?;
+
+                    let result = tera_from_json(from_dynamic(&result).unwrap())?;
+
+                    trace!(target: ROOT, ?result, fn_name, ?vars, "Rhai: return value from Tera filter");
+
+                    Ok(result)
+                };
+
+                tera.register_filter(name.clone(), f);
+
+                info!(target: ROOT, fn_name = name, file = ?file, "register Tera filter");
+            }
         }
 
         Ok(())

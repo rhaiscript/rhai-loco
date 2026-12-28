@@ -37,7 +37,6 @@ Import `rhai-loco` inside `Cargo.toml`:
 rhai-loco = "1.1.0"
 ```
 
-
 Configuration
 -------------
 
@@ -122,7 +121,8 @@ async fn after_routes(&self, router: AxumRouter, _ctx: &AppContext) -> Result<Ax
 }
 ```
 
-Each Rhai script file (extension `.rhai`) can contain multiple filters. Sub-directories are ignored.
+Each Rhai script file (extension `.rhai`, or `.rgrn` with the `grain` feature)
+can contain multiple filters. Sub-directories are ignored.
 
 Each function inside the Rhai script file constitutes one filter, unless marked as `private`.
 The name of the function is the name of the filter.
@@ -393,3 +393,20 @@ async fn initializers(_ctx: &AppContext) -> Result<Vec<Box<dyn Initializer>>> {
     ])
 }
 ```
+
+
+Rhai Grain Bytecode Files
+-------------------------
+
+The `grain` feature (enabled by defualt) enables loading precompiled [Rhai Grain](https://rhai.rs)
+bytecode files as well as Rhai source files.
+
+File content determines the format, not the extension: files starting with the Grain
+bytecode marker are loaded as such, regardless of extension. Invalid or incompatible
+Grain bytecode files produce an error.
+
+Requesting a script without an extension looks for `.rgrn` first and then `.rhai`.
+Explicit requested filenames are loaded as given.
+
+Tera filter discovery scans both extensions and prefers `.rgrn` (when a matching `.rhai`
+file exists). The Grain bytecodes must be compiled for a compatible Rhai configuration.
