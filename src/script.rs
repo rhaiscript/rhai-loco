@@ -1,5 +1,5 @@
 use crate::{
-    CallFnOptions, Dynamic, Engine, EvalAltResult, FnAccess, FuncArgs, Position, RhaiResult, Scope,
+    CallFnOptions, Engine, EvalAltResult, FnAccess, FuncArgs, Position, RhaiResult, Scope, Variant,
     AST,
 };
 use std::{
@@ -92,19 +92,46 @@ impl Script {
         }
     }
 
-    pub(crate) fn call(
+    pub(crate) fn call<T: Variant + Clone>(
         &self,
         engine: &Engine,
         options: CallFnOptions,
         scope: &mut Scope,
         name: &str,
         args: impl FuncArgs,
-    ) -> RhaiResult<Dynamic> {
+    ) -> RhaiResult<T> {
         match self {
-            Self::Ast(ast) => engine.call_fn_with_options(options, scope, ast, name, args),
+            Self::Ast(ast) => engine.call_fn_with_options::<T>(options, scope, ast, name, args),
+            #[cfg(feature = "grain")]
+            Self::Grain(program) => rhai::grain::Vm::new(engine).call_fn_with_options::<T>(
+                options.with_lazy_callbacks(program),
+                scope,
+                program,
+                name,
+                args,
+            ),
+        }
+    }
+
+    pub(crate) fn eval<T: Variant + Clone>(
+        &self,
+        engine: &Engine,
+        scope: &mut Scope,
+    ) -> RhaiResult<T> {
+        match self {
+            Self::Ast(ast) => engine.eval_ast_with_scope(scope, ast),
             #[cfg(feature = "grain")]
             Self::Grain(program) => rhai::grain::Vm::new(engine)
-                .call_fn_with_options(options, scope, program, name, args),
+                .eval_with_lazy_callbacks(scope, program)?
+                .try_cast_result::<T>()
+                .map_err(|value| {
+                    EvalAltResult::ErrorMismatchOutputType(
+                        engine.map_type_name(std::any::type_name::<T>()).into(),
+                        engine.map_type_name(value.type_name()).into(),
+                        Position::NONE,
+                    )
+                    .into()
+                }),
         }
     }
 }

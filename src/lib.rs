@@ -245,6 +245,7 @@ impl RhaiScript {
     /// * Error if the script file does not exist.
     /// * Error if there is a syntax error during compilation.
     /// * Error if there is an error during script evaluation.
+    #[inline(always)]
     pub fn run_script(
         &self,
         script_file: &str,
@@ -252,9 +253,66 @@ impl RhaiScript {
         fn_name: &str,
         args: impl FuncArgs,
     ) -> RhaiResult<Value> {
-        let script_path = select_path(self.scripts_path.join(script_file)).map_err(|err| {
+        self.run_script_with_scope(script_file, &mut Scope::new(), data, fn_name, args)
+    }
+
+    /// Run a script with a caller-provided scope.
+    ///
+    /// An empty `fn_name` evaluates the script file directly.
+    ///
+    /// # Errors
+    ///
+    /// * Error if the script file does not exist.
+    /// * Error if there is a syntax error during compilation.
+    /// * Error if there is an error during script evaluation.
+    #[inline(always)]
+    pub fn run_script_with_scope(
+        &self,
+        script_file: &str,
+        scope: &mut Scope,
+        data: &mut (impl Serialize + DeserializeOwned + Debug),
+        fn_name: &str,
+        args: impl FuncArgs,
+    ) -> RhaiResult<Value> {
+        let mut this_ptr = to_dynamic(&*data).unwrap();
+
+        let result = self
+            .run_script_raw::<Dynamic>(script_file, scope, Some(&mut this_ptr), fn_name, args)
+            .map(|value| from_dynamic(&value).unwrap());
+
+        *data = from_dynamic(&this_ptr).unwrap();
+
+        result
+    }
+
+    /// Run a script with a caller-provided `scope` and optional `this_ptr`.
+    ///
+    /// An empty `fn_name` evaluates the script file directly and does not bind `this_ptr`.
+    ///
+    /// # Errors
+    ///
+    /// * Error if the script file does not exist.
+    /// * Error if there is a syntax error during compilation.
+    /// * Error if there is an error during script evaluation.
+    pub fn run_script_raw<T: Variant + Clone>(
+        &self,
+        script_file: impl AsRef<Path>,
+        scope: &mut Scope,
+        this_ptr: Option<&mut Dynamic>,
+        fn_name: &str,
+        args: impl FuncArgs,
+    ) -> RhaiResult<T> {
+        let script_file = script_file.as_ref();
+        let script_name = script_file.to_string_lossy();
+        let path =
+            if script_file.is_absolute() || script_file.starts_with(self.scripts_path.as_path()) {
+                script_file.to_path_buf()
+            } else {
+                self.scripts_path.join(script_file)
+            };
+        let script_path = select_path(path).map_err(|err| {
             EvalAltResult::ErrorSystem(
-                format!("cannot resolve script file '{script_file}'"),
+                format!("cannot resolve script file '{script_name}'"),
                 err.into(),
             )
         })?;
@@ -266,7 +324,7 @@ impl RhaiScript {
                 debug!(target: ROOT, script = script_path.to_string_lossy().as_ref(), message = SCRIPT_FILE_NOT_FOUND);
                 return Err(EvalAltResult::ErrorSystem(
                     SCRIPT_FILE_NOT_FOUND.to_string(),
-                    script_file.into(),
+                    script_name.into_owned().into(),
                 )
                 .into());
             }
@@ -280,29 +338,34 @@ impl RhaiScript {
         let mut cache = self.cache.write().unwrap();
 
         let script = if let Some(script) = cache.get(&script_path) {
-            script
+            Arc::clone(script)
         } else {
-            let script = Script::load(self.engine(), &script_path)?;
-            cache.entry(script_path).or_insert_with(|| Arc::new(script))
+            let script = Arc::new(Script::load(self.engine(), &script_path)?);
+            cache.insert(script_path.clone(), Arc::clone(&script));
+            script
         };
+        drop(cache);
+
+        if fn_name.is_empty() {
+            return script.eval::<T>(self.engine(), scope);
+        }
 
         let source = script.source();
-        debug!(fn_name, ?data, source, "Rhai: call function");
+        debug!(fn_name, ?this_ptr, source, "Rhai: call function");
 
-        let mut obj = to_dynamic(&*data).unwrap();
-        let options = CallFnOptions::new().bind_this_ptr(&mut obj);
+        let options = match this_ptr {
+            Some(this) => CallFnOptions::new().bind_this_ptr(this),
+            None => CallFnOptions::new(),
+        };
 
         let result = script
-            .call(self.engine(), options, &mut Scope::new(), fn_name, args)
-            .map(|v| from_dynamic(&v).unwrap())
+            .call::<T>(self.engine(), options, scope, fn_name, args)
             .map_err(|err| match *err {
                 EvalAltResult::ErrorInFunctionCall(f, _, e, Position::NONE) if f == fn_name => e,
                 _ => err,
             });
 
-        *data = from_dynamic(&obj).unwrap();
-
-        debug!(?result, ?data, fn_name, source, "Rhai: function returns");
+        debug!(error = ?result.as_ref().err(), fn_name, source, "Rhai: function returns");
 
         result
     }
