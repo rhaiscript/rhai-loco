@@ -11,7 +11,7 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-rhai = { version = "1.28", features = ["sync", "serde"] }
+rhai = { version = "1.28.1", features = ["sync", "serde", "internals"] }
 loco-rs = { version = "1.1.0" }
 axum = { version = "0.8.1" }
 tera = { version = "2" }
